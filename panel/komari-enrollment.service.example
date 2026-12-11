@@ -1,0 +1,28 @@
+[Unit]
+Description=Komari per-device enrollment gateway
+After=network.target komari.service
+Wants=komari.service
+
+[Service]
+User=komari
+Group=komari
+WorkingDirectory=/var/lib/komari
+ExecStart=/usr/bin/python3 /opt/komari/enrollment.py --config /var/lib/komari/enrollment-settings.json
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/komari
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=96M
+TasksMax=64
+LimitNOFILE=512
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=multi-user.target

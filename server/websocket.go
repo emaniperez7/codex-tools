@@ -1,0 +1,499 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/emaniperez7/codex-tools/dnsresolver"
+	v2 "github.com/emaniperez7/codex-tools/protocol/v2"
+	"github.com/emaniperez7/codex-tools/terminal"
+	"github.com/emaniperez7/codex-tools/utils"
+	"github.com/emaniperez7/codex-tools/ws"
+	"github.com/gorilla/websocket"
+)
+
+var (
+	v2AckMu        sync.Mutex
+	v2AckEventIDs  []string
+	v2SeenEvents   = make(map[string]time.Time)
+	terminalDialMu sync.Mutex
+	terminalDials  = make(map[string]struct{})
+)
+
+const (
+	v2SeenEventTTL   = 10 * time.Minute
+	v2SeenEventLimit = 4096
+)
+
+const deviceHeartbeatInterval = 60 * time.Second
+const deviceReadTimeout = 180 * time.Second
+
+func EstablishWebSocketConnection(onRestartRequired func()) {
+	var conn *ws.SafeConn
+	defer func() {
+		if conn != nil {
+			conn.Close()
+		}
+	}()
+	retry := 0
+	for conn == nil {
+		var err error
+		conn, err = connectWebSocket(buildWebSocketEndpoint())
+		if err == nil {
+			break
+		}
+		retry++
+		log.Printf("Device connection unavailable; reconnect attempt %d", retry)
+		if retry > flags.MaxRetries {
+			conn, err = runPostFallback(buildWebSocketEndpoint(), 0, onRestartRequired)
+			if err != nil {
+				return
+			}
+		} else {
+			time.Sleep(fleetReconnectDelay(retry))
+		}
+	}
+	// Static metadata is a small notification on the existing socket; no second
+	// TLS/HTTP connection is required and no system resource collectors run.
+	if err := conn.WriteMessage(websocket.TextMessage, v2.BuildBasicInfoPayload(deviceBasicInfo())); err != nil {
+		return
+	}
+	done := make(chan struct{})
+	go handleWebSocketMessages(conn, done, onRestartRequired)
+	heartbeat := time.NewTimer(fleetReportDelay(deviceHeartbeatInterval))
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-heartbeat.C:
+			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				return
+			}
+			heartbeat.Reset(fleetReportDelay(deviceHeartbeatInterval))
+		}
+	}
+}
+
+func buildWebSocketEndpoint() string {
+	websocketEndpoint := strings.TrimSuffix(flags.Endpoint, "/") + "/api/clients/v2/rpc?token=" + flags.Token
+	websocketEndpoint = "ws" + strings.TrimPrefix(websocketEndpoint, "http")
+	if convertedEndpoint, err := utils.ConvertIDNToASCII(websocketEndpoint); err == nil {
+		return convertedEndpoint
+	} else {
+		log.Printf("Warning: Failed to convert WebSocket IDN to ASCII: %v", err)
+	}
+	return websocketEndpoint
+}
+
+func runPostFallback(websocketEndpoint string, _ float64, onRestartRequired func()) (*ws.SafeConn, error) {
+	// The long pull already proves liveness and delivers commands. Do not send a
+	// parallel metrics/heartbeat POST stream while WebSocket is unavailable.
+	ctx, cancel := context.WithCancel(context.Background())
+	pullDone := make(chan struct{})
+	go func() {
+		defer close(pullDone)
+		runV2PullLoop(ctx, onRestartRequired)
+	}()
+	defer func() {
+		cancel()
+		<-pullDone
+	}()
+	attempt := 0
+	timer := time.NewTimer(fleetReconnectDelay(attempt))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+			conn, err := connectWebSocket(websocketEndpoint)
+			if err == nil {
+				return conn, nil
+			}
+			attempt++
+			timer.Reset(fleetReconnectDelay(attempt))
+		}
+	}
+}
+
+func runV2PullLoop(ctx context.Context, onRestartRequired func()) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		pullID := fmt.Sprintf("pull-%d", time.Now().UnixNano())
+		ackIDs := snapshotV2AckEventIDs()
+		payload := v2.NewRequest(pullID, v2.MethodAgentPull, map[string]interface{}{
+			"capabilities":  []string{"exec", "terminal", "file", "startup_config", "switch_version"},
+			"ack_event_ids": ackIDs,
+		})
+		resp, err := postV2RequestContext(ctx, payload)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Println("Failed to POST v2 pull:", err)
+			timer := time.NewTimer(time.Duration(flags.ReconnectInterval) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
+		}
+		clearV2AckEventIDs(ackIDs)
+		processV2ResponseEvents(resp, onRestartRequired)
+	}
+}
+
+func postV2Request(payload []byte) (*v2.Response, error) {
+	return postV2RequestContext(context.Background(), payload)
+}
+
+func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, error) {
+	endpoint := strings.TrimSuffix(flags.Endpoint, "/") + "/api/clients/v2/rpc?token=" + flags.Token
+	body := payload
+	compressed := false
+	if !flags.DisableCompression {
+		if gz, err := gzipBytes(payload); err == nil {
+			body = gz
+			compressed = true
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if compressed {
+		req.Header.Set("Content-Encoding", "gzip")
+	}
+	client := dnsresolver.GetHTTPClientWithPreference(35*time.Second, flags.PreferIPVersion)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	bytesBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status, Body: string(bytesBody)}
+	}
+	rpcResp, err := parseV2Response(bytesBody)
+	if err != nil {
+		return nil, err
+	}
+	return rpcResp, nil
+}
+
+func processV2ResponseEvents(resp *v2.Response, onRestartRequired func()) {
+	if resp == nil || resp.Result == nil {
+		return
+	}
+	var result v2.EventResult
+	if err := v2.BindResult(resp.Result, &result); err != nil {
+		log.Println("Failed to bind v2 event result:", err)
+		return
+	}
+	for _, event := range result.Events {
+		if processV2Event(nil, event.Method, event.Params, event.ID, onRestartRequired) {
+			addV2AckEventID(event.ID)
+		}
+	}
+}
+
+func snapshotV2AckEventIDs() []string {
+	v2AckMu.Lock()
+	defer v2AckMu.Unlock()
+	return append([]string{}, v2AckEventIDs...)
+}
+
+func clearV2AckEventIDs(sent []string) {
+	if len(sent) == 0 {
+		return
+	}
+	sentSet := make(map[string]struct{}, len(sent))
+	for _, id := range sent {
+		sentSet[id] = struct{}{}
+	}
+	v2AckMu.Lock()
+	defer v2AckMu.Unlock()
+	remaining := v2AckEventIDs[:0]
+	for _, id := range v2AckEventIDs {
+		if _, ok := sentSet[id]; !ok {
+			remaining = append(remaining, id)
+		}
+	}
+	v2AckEventIDs = remaining
+}
+
+func addV2AckEventID(id string) {
+	if id == "" {
+		return
+	}
+	v2AckMu.Lock()
+	defer v2AckMu.Unlock()
+	v2AckEventIDs = append(v2AckEventIDs, id)
+}
+
+func markV2EventSeen(id string) bool {
+	if id == "" {
+		return true
+	}
+	v2AckMu.Lock()
+	defer v2AckMu.Unlock()
+	now := time.Now()
+	for eventID, seenAt := range v2SeenEvents {
+		if now.Sub(seenAt) > v2SeenEventTTL {
+			delete(v2SeenEvents, eventID)
+		}
+	}
+	if _, ok := v2SeenEvents[id]; ok {
+		return false
+	}
+	if len(v2SeenEvents) >= v2SeenEventLimit {
+		var oldestID string
+		var oldest time.Time
+		for eventID, seenAt := range v2SeenEvents {
+			if oldestID == "" || seenAt.Before(oldest) {
+				oldestID, oldest = eventID, seenAt
+			}
+		}
+		if oldestID != "" {
+			delete(v2SeenEvents, oldestID)
+		}
+	}
+	v2SeenEvents[id] = now
+	return true
+}
+
+func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
+	dialer := newWSDialer()
+
+	conn, resp, err := dialer.Dial(websocketEndpoint, nil)
+	if err != nil {
+		if resp != nil && resp.StatusCode != 101 {
+			return nil, &httpStatusError{StatusCode: resp.StatusCode, Status: resp.Status}
+		}
+		return nil, err
+	}
+
+	conn.SetReadDeadline(time.Now().Add(deviceReadTimeout))
+	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(deviceReadTimeout)) })
+	return ws.NewSafeConn(conn), nil
+}
+
+func handleWebSocketMessages(conn *ws.SafeConn, done chan<- struct{}, onRestartRequired func()) {
+	defer close(done)
+	for {
+		conn.SetReadDeadline(time.Now().Add(deviceReadTimeout))
+		_, message_raw, err := conn.ReadMessage()
+		if err != nil {
+			log.Println("WebSocket read error:", err)
+			return
+		}
+		var message v2.Request
+		err = json.Unmarshal(message_raw, &message)
+		if err != nil {
+			log.Println("Bad ws message:", err)
+			continue
+		}
+		if message.JSONRPC != v2.Version {
+			log.Printf("Bad v2 ws message version %q", message.JSONRPC)
+			continue
+		}
+		processV2Event(conn, message.Method, message.Params, "", onRestartRequired)
+	}
+}
+
+func processV2Event(conn *ws.SafeConn, method string, params interface{}, eventID string, onRestartRequired func()) bool {
+	if !markV2EventSeen(eventID) {
+		return true
+	}
+	switch method {
+	case v2.MethodAgentExec:
+		var p struct {
+			TaskID  string `json:"task_id"`
+			Command string `json:"command"`
+		}
+		if err := v2.BindParams(params, &p); err == nil {
+			go NewTask(p.TaskID, p.Command)
+			return true
+		} else {
+			log.Printf("bad v2 exec params: %v", err)
+		}
+	case v2.MethodAgentPing:
+		// Resource/network monitoring is disabled for this management profile.
+		return true
+	case v2.MethodAgentTerminal:
+		var p struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := v2.BindParams(params, &p); err == nil {
+			go establishTerminalConnection(flags.Token, p.RequestID, flags.Endpoint)
+			return true
+		} else {
+			log.Printf("bad v2 terminal params: %v", err)
+		}
+	case v2.MethodAgentMessage, v2.MethodAgentEvent:
+		log.Printf("received v2 %s: %+v", method, params)
+		return true
+	case v2.MethodAgentFile:
+		var operation v2.FileOperation
+		if err := v2.BindParams(params, &operation); err == nil {
+			go handleFileOperation(operation)
+			return true
+		} else {
+			log.Printf("bad v2 file params: %v", err)
+		}
+	case v2.MethodAgentStartupConfig:
+		var p v2.StartupConfigParams
+		if err := v2.BindParams(params, &p); err == nil && p.RequestID != "" {
+			go handleStartupConfig(p)
+			return true
+		}
+		log.Print("bad v2 startup configuration params")
+	case v2.MethodAgentSwitchVersion:
+		var p v2.SwitchVersionParams
+		if err := v2.BindParams(params, &p); err != nil {
+			log.Printf("bad v2 switch version params: %v", err)
+		} else {
+			go switchAgentVersion(p.Version, onRestartRequired)
+			return true
+		}
+	default:
+		log.Printf("unknown v2 event method %s", method)
+	}
+	return false
+}
+
+// connectWebSocket attempts to establish a WebSocket connection and upload basic info
+
+// establishTerminalConnection 建立终端连接并使用terminal包处理终端操作
+func establishTerminalConnection(token, id, endpoint string) {
+	if id != "" {
+		terminalDialMu.Lock()
+		if _, active := terminalDials[id]; active {
+			terminalDialMu.Unlock()
+			return
+		}
+		terminalDials[id] = struct{}{}
+		terminalDialMu.Unlock()
+		defer func() {
+			terminalDialMu.Lock()
+			delete(terminalDials, id)
+			terminalDialMu.Unlock()
+		}()
+	}
+
+	endpoint = strings.TrimSuffix(endpoint, "/") + "/api/clients/terminal?token=" + token + "&id=" + id
+	endpoint = "ws" + strings.TrimPrefix(endpoint, "http")
+
+	// 转换中文域名为 ASCII 兼容编码
+	if convertedEndpoint, err := utils.ConvertIDNToASCII(endpoint); err == nil {
+		endpoint = convertedEndpoint
+	} else {
+		log.Printf("Warning: Failed to convert Terminal WebSocket IDN to ASCII: %v", err)
+	}
+
+	// 会话保留期间持续重试，避免一次临时网络失败让终端请求永久丢失。
+	const retryWindow = 5 * time.Minute
+	deadline := time.Now().Add(retryWindow)
+	established := false
+	for time.Now().Before(deadline) {
+		dialer := newWSDialer()
+		conn, resp, err := dialer.Dial(endpoint, nil)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err != nil {
+			if resp != nil && isTerminalPermanentReject(resp.StatusCode) {
+				log.Printf("Terminal session %s rejected by server (%s), closing local session", id, resp.Status)
+				terminal.CloseSession(id)
+				return
+			}
+			if established && !terminal.HasSession(id) {
+				return
+			}
+			log.Println("Failed to establish terminal connection, retrying in 15s:", err)
+			wait := 15 * time.Second
+			if remaining := time.Until(deadline); remaining < wait {
+				wait = remaining
+			}
+			if wait > 0 {
+				time.Sleep(wait)
+			}
+			continue
+		}
+
+		var retry bool
+		if established {
+			retry = terminal.ReattachTerminal(conn, id)
+		} else {
+			established = true
+			retry = terminal.StartTerminal(conn, id)
+		}
+		_ = conn.Close()
+		if !retry {
+			break
+		}
+		// 严格对齐本地会话的保留截止时间：若会话处于浏览器挂起倒计时中，不因
+		// 反复断连而无限延长重试窗口；正常活跃连接断线则获得完整 5 分钟窗口。
+		if sessionDeadline, ok := terminal.SessionDeadline(id); ok {
+			deadline = sessionDeadline
+		} else if !terminal.HasSession(id) {
+			shortDeadline := time.Now().Add(5 * time.Second)
+			if shortDeadline.Before(deadline) {
+				deadline = shortDeadline
+			}
+		} else {
+			deadline = time.Now().Add(retryWindow)
+		}
+		// 会话已建连后因对端断线返回 retry，短暂间隔后即可重连，不必等满 15s。
+		wait := 2 * time.Second
+		if remaining := time.Until(deadline); remaining < wait {
+			wait = remaining
+		}
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+}
+
+func isTerminalPermanentReject(statusCode int) bool {
+	switch statusCode {
+	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden, http.StatusGone:
+		return true
+	default:
+		return false
+	}
+}
+
+// newWSDialer 构造统一的 WebSocket 拨号器（自定义解析、IPv4/IPv6 动态排序、可选 TLS 忽略）
+func newWSDialer() *websocket.Dialer {
+	d := &websocket.Dialer{
+		HandshakeTimeout:  15 * time.Second,
+		NetDialContext:    dnsresolver.GetDialContextWithPreference(15*time.Second, flags.PreferIPVersion),
+		Proxy:             dnsresolver.ProxyForRequest,
+		EnableCompression: false,
+	}
+	if flags.IgnoreUnsafeCert {
+		d.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	}
+	return d
+}

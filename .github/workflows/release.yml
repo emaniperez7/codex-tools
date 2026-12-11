@@ -1,0 +1,71 @@
+name: Release Files
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-files-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-latest:
+    if: ${{ github.event_name != 'release' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Synchronize latest release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          task_dir=$(mktemp -d)
+          trap 'rm -rf "$task_dir"' EXIT
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > "$task_dir/release.json"
+          tag=$(jq -r .tag_name "$task_dir/release.json")
+          asset_id=$(jq -r '[.assets[] | select(.name == "codex-tools")][0].id // empty' "$task_dir/release.json")
+          if [ -z "$asset_id" ]; then
+            asset_id=$(jq -r '[.assets[] | select(.name == "codex-tools-linux-amd64" or .name == "komari-agent-linux-amd64")][0].id // empty' "$task_dir/release.json")
+            [ -n "$asset_id" ] || { echo "No Linux amd64 executable found."; exit 1; }
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" -f name=codex-tools --silent
+          fi
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern codex-tools --dir "$task_dir"
+          digest=$(sha256sum "$task_dir/codex-tools" | cut -d' ' -f1)
+          expected=$(jq -r --argjson id "$asset_id" '.assets[] | select(.id == $id) | .digest // empty' "$task_dir/release.json")
+          if [ -n "$expected" ]; then
+            [ "$expected" = "sha256:$digest" ] || { echo "Release digest mismatch."; exit 1; }
+          fi
+          printf '%s  codex-tools\n' "$digest" > "$task_dir/SHA256SUMS"
+          gh release upload "$tag" "$task_dir/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --clobber
+          jq -r --argjson keep "$asset_id" '.assets[] | select(.id != $keep) | select(.name | test("^(codex-tools-linux-|komari-agent-)")) | .id' "$task_dir/release.json" |
+          while IFS= read -r obsolete_id; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$obsolete_id" --silent
+          done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "codex-tools ${tag#v}"
+
+  build-and-attach:
+    if: ${{ github.event_name == 'release' && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build codex-tools
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: 0
+          VERSION: ${{ github.event.release.tag_name }}
+        run: |
+          go build -trimpath -ldflags="-s -w -X github.com/emaniperez7/codex-tools/update.CurrentVersion=${VERSION#v}" -o codex-tools
+          sha256sum codex-tools > SHA256SUMS
+      - name: Upload release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" codex-tools SHA256SUMS --repo "$GITHUB_REPOSITORY"
